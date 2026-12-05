@@ -1,7 +1,7 @@
 import streamlit as st
 import yfinance as yf
 import pandas as pd
-import matplotlib.pyplot as plt
+import plotly.graph_objects as go
 
 st.set_page_config(page_title="한·미 Fear & Greed 대시보드", layout="wide")
 
@@ -32,6 +32,7 @@ with st.sidebar:
     display_days = period_map[period_label]
     ema_long = st.slider("기준 이동평균 (EMA)", min_value=10, max_value=40, value=20)
     fg_smooth = st.slider("지수 스무딩 (1 = 당일 원시값)", min_value=1, max_value=5, value=1)
+    ma_regime = st.slider("공격/방어 기준선 (일)", min_value=60, max_value=200, value=120, step=10)
     if st.button("데이터 새로고침"):
         st.cache_data.clear()
         st.rerun()
@@ -86,104 +87,163 @@ def load_us_data():
     ind['junk_bnd'] = close['HYG'] / close['IEF']
     return sp, ind
 
-def calc_df(price, ind, ema_long, fg_smooth, display_days):
+def calc_df(price, ind, ema_long, fg_smooth, ma_regime, display_days):
     df = pd.DataFrame(index=price.index)
     df['price'] = price
+    df['ma_regime'] = price.rolling(ma_regime).mean()
     raw_fg = (ind.rolling(252).rank(pct=True) * 100).mean(axis=1)
     df['fg'] = raw_fg if fg_smooth == 1 else raw_fg.ewm(span=fg_smooth).mean()
     df['ema'] = df['fg'].ewm(span=ema_long).mean()
-    # 지수(fg)와 기준 이평(EMA)의 직접 괴리로 즉각 반응하는 오실레이터 계산
     df['osc'] = (df['fg'] - df['ema']) / 500.0
     return df.dropna().tail(display_days)
 
-def plot_triple_axis(df, index_name, ema_long, period_label):
+def get_mode_text(df, ma_regime):
+    if df['price'].iloc[-1] >= df['ma_regime'].iloc[-1]:
+        return f"🟢 공격 모드 ({ma_regime}일선 위)"
+    return f"🔴 방어 모드 ({ma_regime}일선 아래)"
+
+def plot_triple_axis_plotly(df, index_name, ema_long, ma_regime, period_label):
     latest_fg = df['fg'].iloc[-1]
     latest_ema = df['ema'].iloc[-1]
     latest_osc = df['osc'].iloc[-1]
+    mode_text = get_mode_text(df, ma_regime)
 
-    fig, ax1 = plt.subplots(figsize=(14, 6))
-    l1 = ax1.plot(df.index, df['fg'], color='#1f77b4', linewidth=2, label='Fear & Greed Index')
-    l2 = ax1.plot(df.index, df['ema'], color='#ff7f0e', linewidth=1.8, label=f'F&G EMA{ema_long}')
-    ax1.set_ylabel('Fear & Greed Index', color='#1f77b4')
-    ax1.tick_params(axis='y', colors='#1f77b4')
-    ax1.set_ylim(0, 100)
-    ax1.grid(axis='x', linestyle=':', alpha=0.4)
-    for y in [20, 50, 80]:
-        ax1.axhline(y, color='gray', linestyle='--', linewidth=0.7, alpha=0.6)
-
-    ax2 = ax1.twinx()
-    l3 = ax2.plot(df.index, df['price'], color='gray', linewidth=1.2, alpha=0.75, label=index_name)
-    ax2.set_ylabel(index_name, color='gray')
-    ax2.tick_params(axis='y', colors='gray')
-
-    ax3 = ax1.twinx()
-    ax3.spines['right'].set_position(('outward', 60))
-    l4 = ax3.plot(df.index, df['osc'], color='#7b68ee', linewidth=1.6, label='Fear & Greed Oscillator')
-    ax3.axhline(0, color='#7b68ee', linestyle='-', linewidth=0.8, alpha=0.45)
-    ax3.set_ylabel('Oscillator', color='#7b68ee')
-    ax3.tick_params(axis='y', colors='#7b68ee')
     max_abs = max(abs(df['osc'].min()), abs(df['osc'].max())) * 1.15
-    if max_abs > 0:
-        ax3.set_ylim(-max_abs, max_abs)
+    if max_abs == 0:
+        max_abs = 0.02
 
-    lines = l1 + l2 + l4 + l3
-    labels = [l.get_label() for l in lines]
-    ax1.legend(lines, labels, loc='upper left', ncol=2, frameon=True, fontsize=9)
-    plt.title(
-        f"{index_name} - Fear & Greed Index + EMA{ema_long} + Oscillator ({period_label})\n"
-        f"Fear & Greed {latest_fg:.1f} | EMA{ema_long} {latest_ema:.1f} | Oscillator {latest_osc:.4f}",
-        fontsize=12
+    fig = go.Figure()
+
+    # 왼쪽 Y축: Fear & Greed Index (파랑) + EMA (주황)
+    fig.add_trace(go.Scatter(
+        x=df.index, y=df['fg'], name='Fear & Greed Index',
+        line=dict(color='#1f77b4', width=2.2), yaxis='y',
+        hovertemplate='%{y:.1f}'
+    ))
+    fig.add_trace(go.Scatter(
+        x=df.index, y=df['ema'], name=f'F&G EMA{ema_long}',
+        line=dict(color='#ff7f0e', width=1.8), yaxis='y',
+        hovertemplate='%{y:.1f}'
+    ))
+
+    # 오른쪽 1번 Y축: 주가 지수 (회색) + 공격/방어 기준선 (청록 점선)
+    fig.add_trace(go.Scatter(
+        x=df.index, y=df['price'], name=index_name,
+        line=dict(color='gray', width=1.3), opacity=0.8, yaxis='y2',
+        hovertemplate='%{y:,.1f}'
+    ))
+    fig.add_trace(go.Scatter(
+        x=df.index, y=df['ma_regime'], name=f'{index_name} MA{ma_regime} (공격/방어선)',
+        line=dict(color='#00897b', width=1.5, dash='dash'), yaxis='y2',
+        hovertemplate='%{y:,.1f}'
+    ))
+
+    # 오른쪽 2번 Y축: Oscillator (보라, 0선 중심)
+    fig.add_trace(go.Scatter(
+        x=df.index, y=df['osc'], name='Fear & Greed Oscillator',
+        line=dict(color='#7b68ee', width=1.7), yaxis='y3',
+        hovertemplate='%{y:+.4f}'
+    ))
+
+    # 기준 점선 (20, 50, 80 및 Oscillator 0선)
+    shapes = []
+    for y_val in [20, 50, 80]:
+        shapes.append(dict(
+            type='line', xref='paper', x0=0, x1=0.86, yref='y', y0=y_val, y1=y_val,
+            line=dict(color='gray', width=0.8, dash='dot')
+        ))
+    shapes.append(dict(
+        type='line', xref='paper', x0=0, x1=0.86, yref='y3', y0=0, y1=0,
+        line=dict(color='#7b68ee', width=0.9, dash='solid')
+    ))
+
+    fig.update_layout(
+        title=dict(
+            text=(
+                f"{index_name} - Fear & Greed Index + EMA{ema_long} + Oscillator ({period_label}) | {mode_text}<br>"
+                f"<sup>Fear & Greed {latest_fg:.1f} | EMA{ema_long} {latest_ema:.1f} | Oscillator {latest_osc:+.4f}</sup>"
+            ),
+            x=0.5, xanchor='center'
+        ),
+        height=640,
+        template='plotly_white',
+        hovermode='x unified',
+        shapes=shapes,
+        legend=dict(orientation='h', yanchor='bottom', y=1.02, xanchor='left', x=0),
+        margin=dict(l=60, r=70, t=95, b=50),
+        xaxis=dict(
+            domain=[0.0, 0.86],
+            showspikes=True, spikemode='across', spikesnap='cursor',
+            spikecolor='gray', spikethickness=1, spikedash='dot'
+        ),
+        yaxis=dict(
+            title=dict(text='Fear & Greed Index', font=dict(color='#1f77b4')),
+            tickfont=dict(color='#1f77b4'),
+            range=[0, 100],
+            showspikes=True, spikemode='across',
+            spikecolor='gray', spikethickness=1, spikedash='dot'
+        ),
+        yaxis2=dict(
+            title=dict(text=index_name, font=dict(color='gray')),
+            tickfont=dict(color='gray'),
+            anchor='x', overlaying='y', side='right'
+        ),
+        yaxis3=dict(
+            title=dict(text='Oscillator', font=dict(color='#7b68ee')),
+            tickfont=dict(color='#7b68ee'),
+            anchor='free', overlaying='y', side='right', position=0.96,
+            range=[-max_abs, max_abs]
+        )
     )
-    ax1.set_xlabel('Date')
-    plt.tight_layout()
     return fig
 
 with st.spinner("최신 시장 데이터를 불러오는 중입니다..."):
     kr_price, kr_ind = load_kr_data()
     us_price, us_ind = load_us_data()
 
-kr_df = calc_df(kr_price, kr_ind, ema_long, fg_smooth, display_days)
-us_df = calc_df(us_price, us_ind, ema_long, fg_smooth, display_days)
+kr_df = calc_df(kr_price, kr_ind, ema_long, fg_smooth, ma_regime, display_days)
+us_df = calc_df(us_price, us_ind, ema_long, fg_smooth, ma_regime, display_days)
 
 col1, col2 = st.columns(2)
 with col1:
     kr_diff = kr_df['fg'].iloc[-1] - kr_df['fg'].iloc[-2]
     st.metric(
-        f"한국 Fear & Greed ({kr_df.index[-1].strftime('%Y-%m-%d')}) · Osc {kr_df['osc'].iloc[-1]:+.4f}",
-        f"{kr_df['fg'].iloc[-1]:.1f}",
+        f"한국 ({kr_df.index[-1].strftime('%Y-%m-%d')}) · {get_mode_text(kr_df, ma_regime)}",
+        f"{kr_df['fg'].iloc[-1]:.1f} (Osc {kr_df['osc'].iloc[-1]:+.4f})",
         f"{kr_diff:+.1f} (전일 대비)"
     )
 with col2:
     us_diff = us_df['fg'].iloc[-1] - us_df['fg'].iloc[-2]
     st.metric(
-        f"미국 Fear & Greed ({us_df.index[-1].strftime('%Y-%m-%d')}) · Osc {us_df['osc'].iloc[-1]:+.4f}",
-        f"{us_df['fg'].iloc[-1]:.1f}",
+        f"미국 ({us_df.index[-1].strftime('%Y-%m-%d')}) · {get_mode_text(us_df, ma_regime)}",
+        f"{us_df['fg'].iloc[-1]:.1f} (Osc {us_df['osc'].iloc[-1]:+.4f})",
         f"{us_diff:+.1f} (전일 대비)"
     )
 
 tab1, tab2, tab3 = st.tabs(["한국 시장 (KOSPI)", "미국 시장 (S&P 500)", "한·미 오실레이터 비교"])
 
 with tab1:
-    fig_kr = plot_triple_axis(kr_df, "KOSPI", ema_long, period_label)
-    st.pyplot(fig_kr)
-    plt.close(fig_kr)
+    st.plotly_chart(
+        plot_triple_axis_plotly(kr_df, "KOSPI", ema_long, ma_regime, period_label),
+        use_container_width=True
+    )
 
 with tab2:
-    fig_us = plot_triple_axis(us_df, "S&P 500", ema_long, period_label)
-    st.pyplot(fig_us)
-    plt.close(fig_us)
+    st.plotly_chart(
+        plot_triple_axis_plotly(us_df, "S&P 500", ema_long, ma_regime, period_label),
+        use_container_width=True
+    )
 
 with tab3:
     comp = pd.concat([kr_df['osc'].rename('KOSPI Osc'), us_df['osc'].rename('S&P 500 Osc')], axis=1).ffill().dropna()
-    fig_c, ax = plt.subplots(figsize=(14, 5))
-    ax.plot(comp.index, comp['KOSPI Osc'], color='#7b68ee', linewidth=1.8, label='KOSPI Oscillator')
-    ax.plot(comp.index, comp['S&P 500 Osc'], color='#1f77b4', linewidth=1.8, label='S&P 500 Oscillator')
-    ax.axhline(0, color='gray', linestyle='--', linewidth=0.8)
-    ax.set_ylabel('Oscillator')
-    ax.set_xlabel('Date')
-    ax.legend(loc='upper left')
-    ax.grid(linestyle=':', alpha=0.4)
-    plt.title(f"KOSPI vs S&P 500 Fear & Greed Oscillator ({period_label})")
-    plt.tight_layout()
-    st.pyplot(fig_c)
-    plt.close(fig_c)
+    fig_c = go.Figure()
+    fig_c.add_trace(go.Scatter(x=comp.index, y=comp['KOSPI Osc'], name='KOSPI Oscillator', line=dict(color='#7b68ee', width=2), hovertemplate='%{y:+.4f}'))
+    fig_c.add_trace(go.Scatter(x=comp.index, y=comp['S&P 500 Osc'], name='S&P 500 Oscillator', line=dict(color='#1f77b4', width=2), hovertemplate='%{y:+.4f}'))
+    fig_c.add_hline(y=0, line_dash='dash', line_color='gray')
+    fig_c.update_layout(
+        title=f"KOSPI vs S&P 500 Fear & Greed Oscillator ({period_label})",
+        height=520, template='plotly_white', hovermode='x unified',
+        xaxis=dict(showspikes=True, spikemode='across', spikecolor='gray', spikethickness=1, spikedash='dot'),
+        yaxis=dict(title='Oscillator', showspikes=True, spikemode='across', spikecolor='gray', spikethickness=1, spikedash='dot')
+    )
+    st.plotly_chart(fig_c, use_container_width=True)
