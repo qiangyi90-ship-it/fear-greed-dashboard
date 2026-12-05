@@ -40,35 +40,37 @@ with st.sidebar:
 # --- 데이터 수집 (최근 5년, 1시간 캐싱) ---
 @st.cache_data(ttl=3600)
 def load_kr_data():
+    # 한국 시장: 단·중기 순환 속도에 맞춰 20일/60일 모멘텀, 120일 고저, 15일 변동성, 30일 환율, 10일 외국인 수급 적용
     tickers = ['^KS11', 'KRW=X']
     raw = yf.download(tickers, period='5y', auto_adjust=True, progress=False)['Close']
     ks_dates = raw['^KS11'].dropna().index
     close = raw.ffill().loc[ks_dates].dropna()
 
     ks = close['^KS11']
-    low252 = ks.rolling(252).min()
-    high252 = ks.rolling(252).max()
-    vol20 = ks.pct_change().rolling(20).std()
+    low120 = ks.rolling(120).min()
+    high120 = ks.rolling(120).max()
+    vol15 = ks.pct_change().rolling(15).std()
 
     ind = pd.DataFrame(index=close.index)
-    ind['mom125'] = ks / ks.rolling(125).mean() - 1
-    ind['pos52w'] = (ks - low252) / (high252 - low252).replace(0, np.nan)
-    ind['vol_ratio_inv'] = -(vol20 / vol20.rolling(120).mean() - 1)
-    ind['fx_trend_inv'] = -(close['KRW=X'] / close['KRW=X'].rolling(60).mean() - 1)
+    ind['mom20'] = ks / ks.rolling(20).mean() - 1
+    ind['mom60'] = ks / ks.rolling(60).mean() - 1
+    ind['pos120'] = (ks - low120) / (high120 - low120).replace(0, np.nan)
+    ind['vol_ratio_inv'] = -(vol15 / vol15.rolling(60).mean() - 1)
+    ind['fx_trend_inv'] = -(close['KRW=X'] / close['KRW=X'].rolling(30).mean() - 1)
 
     try:
         from pykrx import stock
         trading = stock.get_market_trading_value_by_date(
             close.index[0].strftime('%Y%m%d'), close.index[-1].strftime('%Y%m%d'), 'KOSPI'
         )
-        ind['foreign20'] = trading['외국인합계'].rolling(20).sum().reindex(ind.index).ffill()
+        ind['foreign10'] = trading['외국인합계'].rolling(10).sum().reindex(ind.index).ffill()
     except Exception:
         pass
     return ks, ind
 
 @st.cache_data(ttl=3600)
 def load_us_data():
-    # CNN Fear & Greed 핵심 구조 반영: 모멘텀, 52주 강도, 시장폭(RSP/SPY), VIX(50일 대비), 안전자산, 정크본드
+    # 미국 시장: CNN Fear & Greed 핵심 구조 유지
     tickers = ['^GSPC', '^VIX', 'SPY', 'RSP', 'TLT', 'HYG', 'LQD']
     raw = yf.download(tickers, period='5y', auto_adjust=True, progress=False)['Close']
     sp_dates = raw['^GSPC'].dropna().index
@@ -87,17 +89,16 @@ def load_us_data():
     ind['junk_demand'] = close['HYG'] / close['LQD']
     return sp, ind
 
-def zscore_to_100(ind, window=252):
+def zscore_to_100(ind, window=252, scale=0.85):
     mean = ind.rolling(window).mean()
     std = ind.rolling(window).std().replace(0, np.nan)
     z = (ind - mean) / std
-    # Z-Score를 0~100으로 부드럽게 변환 (평균=50, ±2표준편차≈85/15)
-    return 100.0 / (1.0 + np.exp(-z * 0.85))
+    return 100.0 / (1.0 + np.exp(-z * scale))
 
-def calc_full_df(price, ind, ema_long, fg_smooth):
+def calc_full_df(price, ind, ema_long, fg_smooth, window=252, scale=0.85):
     df = pd.DataFrame(index=price.index)
     df['price'] = price
-    scores = zscore_to_100(ind, window=252)
+    scores = zscore_to_100(ind, window=window, scale=scale)
     raw_fg = scores.mean(axis=1)
     df['fg'] = raw_fg if fg_smooth == 1 else raw_fg.ewm(span=fg_smooth).mean()
     df['ema'] = df['fg'].ewm(span=ema_long).mean()
@@ -216,8 +217,9 @@ with st.spinner("최근 5년 시장 데이터를 불러오는 중입니다..."):
     kr_price, kr_ind = load_kr_data()
     us_price, us_ind = load_us_data()
 
-kr_full = calc_full_df(kr_price, kr_ind, ema_long, fg_smooth)
-us_full = calc_full_df(us_price, us_ind, ema_long, fg_smooth)
+# 한국은 120일 기준(scale=1.0)으로 더 민감하게, 미국은 252일 기준(scale=0.85) 유지
+kr_full = calc_full_df(kr_price, kr_ind, ema_long, fg_smooth, window=120, scale=1.0)
+us_full = calc_full_df(us_price, us_ind, ema_long, fg_smooth, window=252, scale=0.85)
 
 kr_df = kr_full.tail(display_days)
 us_df = us_full.tail(display_days)
@@ -245,7 +247,7 @@ with tab1:
         plot_triple_axis_plotly(kr_df, "KOSPI", ema_long, period_label),
         use_container_width=True
     )
-    st.subheader("KOSPI 구간별 향후 수익률 및 상승 확률 (최근 약 4년 데이터)")
+    st.subheader("KOSPI 구간별 향후 수익률 및 상승 확률 (최근 약 4.5년 데이터)")
     st.dataframe(analyze_zones(kr_full), use_container_width=True, hide_index=True)
 
 with tab2:
