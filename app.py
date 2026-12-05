@@ -1,8 +1,7 @@
 import streamlit as st
 import yfinance as yf
 import pandas as pd
-import plotly.graph_objects as go
-from plotly.subplots import make_subplots
+import matplotlib.pyplot as plt
 
 st.set_page_config(page_title="한·미 Fear & Greed 대시보드", layout="wide")
 
@@ -23,122 +22,152 @@ if app_pwd and not st.session_state.get("authenticated"):
             st.error("비밀번호가 올바르지 않습니다.")
     st.stop()
 
-st.title("한국 · 미국 Fear & Greed 오실레이터")
+st.title("한국 · 미국 Fear & Greed Index + EMA20 + Oscillator")
 
 # --- 사이드바 설정 ---
 with st.sidebar:
     st.header("차트 설정")
-    period = st.selectbox("조회 기간", ["2y", "3y", "5y"], index=1)
-    ema_span = st.slider("스무딩 기간 (EMA)", min_value=3, max_value=15, value=5)
-    upper_th = st.slider("과열 기준선", min_value=65, max_value=90, value=75)
-    lower_th = st.slider("과매도 기준선", min_value=10, max_value=35, value=25)
+    period_map = {"6 Months": 126, "1 Year": 252, "2 Years": 504}
+    period_label = st.selectbox("표시 기간", list(period_map.keys()), index=1)
+    display_days = period_map[period_label]
+    ema_long = st.slider("기준 이동평균 (EMA)", min_value=10, max_value=40, value=20)
+    ema_short = st.slider("단기 오실레이터 스무딩", min_value=3, max_value=12, value=5)
     if st.button("데이터 새로고침"):
         st.cache_data.clear()
         st.rerun()
 
 # --- 데이터 수집 (1시간 캐싱) ---
 @st.cache_data(ttl=3600)
-def load_us_data(period):
-    tickers = ['^GSPC', '^VIX', 'SPY', 'TLT', 'HYG', 'IEF']
-    raw = yf.download(tickers, period=period, auto_adjust=True, progress=False)['Close']
-    sp_dates = raw['^GSPC'].dropna().index
-    close = raw.ffill().loc[sp_dates].dropna()
-
-    ind = pd.DataFrame(index=close.index)
-    ind['모멘텀(S&P500)'] = close['^GSPC'] / close['^GSPC'].rolling(125).mean() - 1
-    ind['변동성(VIX 역방향)'] = -close['^VIX']
-    ind['안전자산(SPY/TLT)'] = close['SPY'] / close['TLT']
-    ind['위험선호(HYG/IEF)'] = close['HYG'] / close['IEF']
-    return close['^GSPC'], ind
-
-@st.cache_data(ttl=3600)
-def load_kr_data(period):
+def load_kr_data():
     tickers = ['^KS11', '^KQ11', 'KRW=X']
-    raw = yf.download(tickers, period=period, auto_adjust=True, progress=False)['Close']
+    raw = yf.download(tickers, period='3y', auto_adjust=True, progress=False)['Close']
     ks_dates = raw['^KS11'].dropna().index
     close = raw.ffill().loc[ks_dates].dropna()
 
     ind = pd.DataFrame(index=close.index)
-    ind['모멘텀(KOSPI)'] = close['^KS11'] / close['^KS11'].rolling(120).mean() - 1
-    ind['코스닥 상대강도'] = close['^KQ11'] / close['^KS11']
-    ind['변동성(역방향)'] = -close['^KS11'].pct_change().rolling(20).std()
-    ind['원/달러(역방향)'] = -close['KRW=X']
+    ind['momentum'] = close['^KS11'] / close['^KS11'].rolling(120).mean() - 1
+    ind['kosdaq_rel'] = close['^KQ11'] / close['^KS11']
+    ind['vol_inv'] = -close['^KS11'].pct_change().rolling(20).std()
+    ind['fx_inv'] = -close['KRW=X']
 
     try:
         from pykrx import stock
-        start_str = close.index[0].strftime('%Y%m%d')
-        end_str = close.index[-1].strftime('%Y%m%d')
-        trading = stock.get_market_trading_value_by_date(start_str, end_str, 'KOSPI')
-        ind['외국인 20일 수급'] = trading['외국인합계'].rolling(20).sum().reindex(ind.index).ffill()
+        trading = stock.get_market_trading_value_by_date(
+            close.index[0].strftime('%Y%m%d'), close.index[-1].strftime('%Y%m%d'), 'KOSPI'
+        )
+        ind['foreign'] = trading['외국인합계'].rolling(20).sum().reindex(ind.index).ffill()
     except Exception:
         pass
     return close['^KS11'], ind
 
-def calc_oscillator(ind, span):
-    scores = ind.rolling(252).rank(pct=True) * 100
-    osc = scores.mean(axis=1).ewm(span=span).mean().dropna()
-    return osc, scores.loc[osc.index]
+@st.cache_data(ttl=3600)
+def load_us_data():
+    tickers = ['^GSPC', '^VIX', 'SPY', 'TLT', 'HYG', 'IEF']
+    raw = yf.download(tickers, period='3y', auto_adjust=True, progress=False)['Close']
+    sp_dates = raw['^GSPC'].dropna().index
+    close = raw.ffill().loc[sp_dates].dropna()
 
-def get_status(val, upper, lower):
-    if val >= upper:
-        return "과열 (탐욕)"
-    elif val <= lower:
-        return "과매도 (공포)"
-    return "중립"
+    ind = pd.DataFrame(index=close.index)
+    ind['momentum'] = close['^GSPC'] / close['^GSPC'].rolling(125).mean() - 1
+    ind['vix_inv'] = -close['^VIX']
+    ind['safe_hav'] = close['SPY'] / close['TLT']
+    ind['junk_bnd'] = close['HYG'] / close['IEF']
+    return close['^GSPC'], ind
 
-def build_chart(price, osc, price_name, osc_name, upper, lower):
-    fig = make_subplots(
-        rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.06,
-        row_heights=[0.55, 0.45], subplot_titles=(price_name, osc_name)
+def calc_df(price, ind, ema_long, ema_short, display_days):
+    df = pd.DataFrame(index=price.index)
+    df['price'] = price
+    df['fg'] = (ind.rolling(252).rank(pct=True) * 100).mean(axis=1).ewm(span=3).mean()
+    df['ema'] = df['fg'].ewm(span=ema_long).mean()
+    df['osc'] = (df['fg'].ewm(span=ema_short).mean() - df['ema']) / 100.0
+    return df.dropna().tail(display_days)
+
+def plot_triple_axis(df, index_name, ema_long, period_label):
+    latest_fg = df['fg'].iloc[-1]
+    latest_ema = df['ema'].iloc[-1]
+    latest_osc = df['osc'].iloc[-1]
+
+    fig, ax1 = plt.subplots(figsize=(14, 6))
+    l1 = ax1.plot(df.index, df['fg'], color='#1f77b4', linewidth=2, label='Fear & Greed Index')
+    l2 = ax1.plot(df.index, df['ema'], color='#ff7f0e', linewidth=1.8, label=f'F&G EMA{ema_long}')
+    ax1.set_ylabel('Fear & Greed Index', color='#1f77b4')
+    ax1.tick_params(axis='y', colors='#1f77b4')
+    ax1.set_ylim(0, 100)
+    ax1.grid(axis='x', linestyle=':', alpha=0.4)
+    for y in [20, 50, 80]:
+        ax1.axhline(y, color='gray', linestyle='--', linewidth=0.7, alpha=0.6)
+
+    ax2 = ax1.twinx()
+    l3 = ax2.plot(df.index, df['price'], color='gray', linewidth=1.2, alpha=0.75, label=index_name)
+    ax2.set_ylabel(index_name, color='gray')
+    ax2.tick_params(axis='y', colors='gray')
+
+    ax3 = ax1.twinx()
+    ax3.spines['right'].set_position(('outward', 60))
+    l4 = ax3.plot(df.index, df['osc'], color='#7b68ee', linewidth=1.6, label='Fear & Greed Oscillator')
+    ax3.axhline(0, color='#7b68ee', linestyle='-', linewidth=0.8, alpha=0.45)
+    ax3.set_ylabel('Oscillator', color='#7b68ee')
+    ax3.tick_params(axis='y', colors='#7b68ee')
+    max_abs = max(abs(df['osc'].min()), abs(df['osc'].max())) * 1.15
+    if max_abs > 0:
+        ax3.set_ylim(-max_abs, max_abs)
+
+    lines = l1 + l2 + l4 + l3
+    labels = [l.get_label() for l in lines]
+    ax1.legend(lines, labels, loc='upper left', ncol=2, frameon=True, fontsize=9)
+    plt.title(
+        f"{index_name} - Fear & Greed Index + EMA{ema_long} + Oscillator ({period_label})\n"
+        f"Fear & Greed {latest_fg:.1f} | EMA{ema_long} {latest_ema:.1f} | Oscillator {latest_osc:.4f}",
+        fontsize=12
     )
-    fig.add_trace(go.Scatter(x=price.index, y=price, name=price_name, line=dict(color='#1f77b4')), row=1, col=1)
-    fig.add_trace(go.Scatter(x=osc.index, y=osc, name=osc_name, line=dict(color='#ff7f0e', width=2)), row=2, col=1)
-    fig.add_hrect(y0=upper, y1=100, fillcolor='red', opacity=0.12, line_width=0, row=2, col=1)
-    fig.add_hrect(y0=0, y1=lower, fillcolor='green', opacity=0.12, line_width=0, row=2, col=1)
-    fig.add_hline(y=50, line_dash='dot', line_color='gray', row=2, col=1)
-    fig.update_layout(height=620, template='plotly_white', hovermode='x unified', showlegend=False)
-    fig.update_yaxes(range=[0, 100], row=2, col=1)
+    ax1.set_xlabel('Date')
+    plt.tight_layout()
     return fig
 
 with st.spinner("최신 시장 데이터를 불러오는 중입니다..."):
-    us_price, us_ind = load_us_data(period)
-    kr_price, kr_ind = load_kr_data(period)
+    kr_price, kr_ind = load_kr_data()
+    us_price, us_ind = load_us_data()
 
-us_osc, us_scores = calc_oscillator(us_ind, ema_span)
-kr_osc, kr_scores = calc_oscillator(kr_ind, ema_span)
+kr_df = calc_df(kr_price, kr_ind, ema_long, ema_short, display_days)
+us_df = calc_df(us_price, us_ind, ema_long, ema_short, display_days)
 
 col1, col2 = st.columns(2)
 with col1:
-    us_now, us_prev = us_osc.iloc[-1], us_osc.iloc[-2]
     st.metric(
-        label=f"미국 Fear & Greed ({us_osc.index[-1].strftime('%Y-%m-%d')}) · {get_status(us_now, upper_th, lower_th)}",
-        value=f"{us_now:.1f}", delta=f"{us_now - us_prev:+.1f}"
+        f"한국 Fear & Greed ({kr_df.index[-1].strftime('%Y-%m-%d')})",
+        f"{kr_df['fg'].iloc[-1]:.1f}",
+        f"Osc {kr_df['osc'].iloc[-1]:+.4f}"
     )
 with col2:
-    kr_now, kr_prev = kr_osc.iloc[-1], kr_osc.iloc[-2]
     st.metric(
-        label=f"한국 Fear & Greed ({kr_osc.index[-1].strftime('%Y-%m-%d')}) · {get_status(kr_now, upper_th, lower_th)}",
-        value=f"{kr_now:.1f}", delta=f"{kr_now - kr_prev:+.1f}"
+        f"미국 Fear & Greed ({us_df.index[-1].strftime('%Y-%m-%d')})",
+        f"{us_df['fg'].iloc[-1]:.1f}",
+        f"Osc {us_df['osc'].iloc[-1]:+.4f}"
     )
 
-tab1, tab2, tab3 = st.tabs(["미국 시장", "한국 시장", "한·미 동시 비교"])
+tab1, tab2, tab3 = st.tabs(["한국 시장 (KOSPI)", "미국 시장 (S&P 500)", "한·미 오실레이터 비교"])
 
 with tab1:
-    st.plotly_chart(build_chart(us_price.loc[us_osc.index], us_osc, "S&P 500", "미국 오실레이터", upper_th, lower_th), use_container_width=True)
-    with st.expander("미국 세부 지표 최근 점수 보기"):
-        st.dataframe(us_scores.tail(10).round(1).sort_index(ascending=False), use_container_width=True)
+    fig_kr = plot_triple_axis(kr_df, "KOSPI", ema_long, period_label)
+    st.pyplot(fig_kr)
+    plt.close(fig_kr)
 
 with tab2:
-    st.plotly_chart(build_chart(kr_price.loc[kr_osc.index], kr_osc, "KOSPI", "한국 오실레이터", upper_th, lower_th), use_container_width=True)
-    with st.expander("한국 세부 지표 최근 점수 보기"):
-        st.dataframe(kr_scores.tail(10).round(1).sort_index(ascending=False), use_container_width=True)
+    fig_us = plot_triple_axis(us_df, "S&P 500", ema_long, period_label)
+    st.pyplot(fig_us)
+    plt.close(fig_us)
 
 with tab3:
-    comp = pd.concat([us_osc.rename("미국"), kr_osc.rename("한국")], axis=1).ffill().dropna()
-    fig_comp = go.Figure()
-    fig_comp.add_trace(go.Scatter(x=comp.index, y=comp["미국"], name="미국", line=dict(color='#1f77b4', width=2)))
-    fig_comp.add_trace(go.Scatter(x=comp.index, y=comp["한국"], name="한국", line=dict(color='#ff7f0e', width=2)))
-    fig_comp.add_hrect(y0=upper_th, y1=100, fillcolor='red', opacity=0.10, line_width=0)
-    fig_comp.add_hrect(y0=0, y1=lower_th, fillcolor='green', opacity=0.10, line_width=0)
-    fig_comp.update_layout(height=500, template='plotly_white', hovermode='x unified', yaxis=dict(range=[0, 100]))
-    st.plotly_chart(fig_comp, use_container_width=True)
+    comp = pd.concat([kr_df['osc'].rename('KOSPI Osc'), us_df['osc'].rename('S&P 500 Osc')], axis=1).ffill().dropna()
+    fig_c, ax = plt.subplots(figsize=(14, 5))
+    ax.plot(comp.index, comp['KOSPI Osc'], color='#7b68ee', linewidth=1.8, label='KOSPI Oscillator')
+    ax.plot(comp.index, comp['S&P 500 Osc'], color='#1f77b4', linewidth=1.8, label='S&P 500 Oscillator')
+    ax.axhline(0, color='gray', linestyle='--', linewidth=0.8)
+    ax.set_ylabel('Oscillator')
+    ax.set_xlabel('Date')
+    ax.legend(loc='upper left')
+    ax.grid(linestyle=':', alpha=0.4)
+    plt.title(f"KOSPI vs S&P 500 Fear & Greed Oscillator ({period_label})")
+    plt.tight_layout()
+    st.pyplot(fig_c)
+    plt.close(fig_c)
