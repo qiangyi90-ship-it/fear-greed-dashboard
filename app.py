@@ -31,23 +31,32 @@ with st.sidebar:
     period_label = st.selectbox("표시 기간", list(period_map.keys()), index=1)
     display_days = period_map[period_label]
     ema_long = st.slider("기준 이동평균 (EMA)", min_value=10, max_value=40, value=20)
-    ema_short = st.slider("단기 오실레이터 스무딩", min_value=3, max_value=12, value=5)
+    fg_smooth = st.slider("지수 스무딩 (1 = 당일 원시값)", min_value=1, max_value=5, value=1)
     if st.button("데이터 새로고침"):
         st.cache_data.clear()
         st.rerun()
 
+def calc_rsi(series, period=14):
+    delta = series.diff()
+    gain = delta.clip(lower=0).ewm(alpha=1 / period, adjust=False).mean()
+    loss = (-delta.clip(upper=0)).ewm(alpha=1 / period, adjust=False).mean()
+    rs = gain / loss.replace(0, 1e-10)
+    return 100 - (100 / (1 + rs))
+
 # --- 데이터 수집 (1시간 캐싱) ---
 @st.cache_data(ttl=3600)
 def load_kr_data():
-    tickers = ['^KS11', '^KQ11', 'KRW=X']
+    tickers = ['^KS11', 'KRW=X']
     raw = yf.download(tickers, period='3y', auto_adjust=True, progress=False)['Close']
     ks_dates = raw['^KS11'].dropna().index
     close = raw.ffill().loc[ks_dates].dropna()
 
+    ks = close['^KS11']
     ind = pd.DataFrame(index=close.index)
-    ind['momentum'] = close['^KS11'] / close['^KS11'].rolling(120).mean() - 1
-    ind['kosdaq_rel'] = close['^KQ11'] / close['^KS11']
-    ind['vol_inv'] = -close['^KS11'].pct_change().rolling(20).std()
+    ind['rsi14'] = calc_rsi(ks, 14)
+    ind['mom20'] = ks / ks.rolling(20).mean() - 1
+    ind['mom120'] = ks / ks.rolling(120).mean() - 1
+    ind['vol10_inv'] = -ks.pct_change().rolling(10).std()
     ind['fx_inv'] = -close['KRW=X']
 
     try:
@@ -55,10 +64,10 @@ def load_kr_data():
         trading = stock.get_market_trading_value_by_date(
             close.index[0].strftime('%Y%m%d'), close.index[-1].strftime('%Y%m%d'), 'KOSPI'
         )
-        ind['foreign'] = trading['외국인합계'].rolling(20).sum().reindex(ind.index).ffill()
+        ind['foreign5'] = trading['외국인합계'].rolling(5).sum().reindex(ind.index).ffill()
     except Exception:
         pass
-    return close['^KS11'], ind
+    return ks, ind
 
 @st.cache_data(ttl=3600)
 def load_us_data():
@@ -67,19 +76,24 @@ def load_us_data():
     sp_dates = raw['^GSPC'].dropna().index
     close = raw.ffill().loc[sp_dates].dropna()
 
+    sp = close['^GSPC']
     ind = pd.DataFrame(index=close.index)
-    ind['momentum'] = close['^GSPC'] / close['^GSPC'].rolling(125).mean() - 1
+    ind['rsi14'] = calc_rsi(sp, 14)
+    ind['mom20'] = sp / sp.rolling(20).mean() - 1
+    ind['mom125'] = sp / sp.rolling(125).mean() - 1
     ind['vix_inv'] = -close['^VIX']
     ind['safe_hav'] = close['SPY'] / close['TLT']
     ind['junk_bnd'] = close['HYG'] / close['IEF']
-    return close['^GSPC'], ind
+    return sp, ind
 
-def calc_df(price, ind, ema_long, ema_short, display_days):
+def calc_df(price, ind, ema_long, fg_smooth, display_days):
     df = pd.DataFrame(index=price.index)
     df['price'] = price
-    df['fg'] = (ind.rolling(252).rank(pct=True) * 100).mean(axis=1).ewm(span=3).mean()
+    raw_fg = (ind.rolling(252).rank(pct=True) * 100).mean(axis=1)
+    df['fg'] = raw_fg if fg_smooth == 1 else raw_fg.ewm(span=fg_smooth).mean()
     df['ema'] = df['fg'].ewm(span=ema_long).mean()
-    df['osc'] = (df['fg'].ewm(span=ema_short).mean() - df['ema']) / 100.0
+    # 지수(fg)와 기준 이평(EMA)의 직접 괴리로 즉각 반응하는 오실레이터 계산
+    df['osc'] = (df['fg'] - df['ema']) / 500.0
     return df.dropna().tail(display_days)
 
 def plot_triple_axis(df, index_name, ema_long, period_label):
@@ -128,21 +142,23 @@ with st.spinner("최신 시장 데이터를 불러오는 중입니다..."):
     kr_price, kr_ind = load_kr_data()
     us_price, us_ind = load_us_data()
 
-kr_df = calc_df(kr_price, kr_ind, ema_long, ema_short, display_days)
-us_df = calc_df(us_price, us_ind, ema_long, ema_short, display_days)
+kr_df = calc_df(kr_price, kr_ind, ema_long, fg_smooth, display_days)
+us_df = calc_df(us_price, us_ind, ema_long, fg_smooth, display_days)
 
 col1, col2 = st.columns(2)
 with col1:
+    kr_diff = kr_df['fg'].iloc[-1] - kr_df['fg'].iloc[-2]
     st.metric(
-        f"한국 Fear & Greed ({kr_df.index[-1].strftime('%Y-%m-%d')})",
+        f"한국 Fear & Greed ({kr_df.index[-1].strftime('%Y-%m-%d')}) · Osc {kr_df['osc'].iloc[-1]:+.4f}",
         f"{kr_df['fg'].iloc[-1]:.1f}",
-        f"Osc {kr_df['osc'].iloc[-1]:+.4f}"
+        f"{kr_diff:+.1f} (전일 대비)"
     )
 with col2:
+    us_diff = us_df['fg'].iloc[-1] - us_df['fg'].iloc[-2]
     st.metric(
-        f"미국 Fear & Greed ({us_df.index[-1].strftime('%Y-%m-%d')})",
+        f"미국 Fear & Greed ({us_df.index[-1].strftime('%Y-%m-%d')}) · Osc {us_df['osc'].iloc[-1]:+.4f}",
         f"{us_df['fg'].iloc[-1]:.1f}",
-        f"Osc {us_df['osc'].iloc[-1]:+.4f}"
+        f"{us_diff:+.1f} (전일 대비)"
     )
 
 tab1, tab2, tab3 = st.tabs(["한국 시장 (KOSPI)", "미국 시장 (S&P 500)", "한·미 오실레이터 비교"])
