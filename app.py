@@ -1,6 +1,7 @@
 import streamlit as st
 import yfinance as yf
 import pandas as pd
+import numpy as np
 import plotly.graph_objects as go
 
 st.set_page_config(page_title="한·미 Fear & Greed 대시보드", layout="wide")
@@ -31,19 +32,12 @@ with st.sidebar:
     period_label = st.selectbox("표시 기간", list(period_map.keys()), index=1)
     display_days = period_map[period_label]
     ema_long = st.slider("기준 이동평균 (EMA)", min_value=10, max_value=40, value=20)
-    fg_smooth = st.slider("지수 스무딩 (1 = 당일 원시값)", min_value=1, max_value=5, value=1)
+    fg_smooth = st.slider("노이즈 완화 (EMA, 권장 2~3)", min_value=1, max_value=7, value=2)
     if st.button("데이터 새로고침"):
         st.cache_data.clear()
         st.rerun()
 
-def calc_rsi(series, period=14):
-    delta = series.diff()
-    gain = delta.clip(lower=0).ewm(alpha=1 / period, adjust=False).mean()
-    loss = (-delta.clip(upper=0)).ewm(alpha=1 / period, adjust=False).mean()
-    rs = gain / loss.replace(0, 1e-10)
-    return 100 - (100 / (1 + rs))
-
-# --- 데이터 수집 (구간별 예측력 검증을 위해 최근 5년치 수집, 1시간 캐싱) ---
+# --- 데이터 수집 (최근 5년, 1시간 캐싱) ---
 @st.cache_data(ttl=3600)
 def load_kr_data():
     tickers = ['^KS11', 'KRW=X']
@@ -52,44 +46,59 @@ def load_kr_data():
     close = raw.ffill().loc[ks_dates].dropna()
 
     ks = close['^KS11']
+    low252 = ks.rolling(252).min()
+    high252 = ks.rolling(252).max()
+    vol20 = ks.pct_change().rolling(20).std()
+
     ind = pd.DataFrame(index=close.index)
-    ind['rsi14'] = calc_rsi(ks, 14)
-    ind['mom20'] = ks / ks.rolling(20).mean() - 1
-    ind['mom120'] = ks / ks.rolling(120).mean() - 1
-    ind['vol10_inv'] = -ks.pct_change().rolling(10).std()
-    ind['fx_inv'] = -close['KRW=X']
+    ind['mom125'] = ks / ks.rolling(125).mean() - 1
+    ind['pos52w'] = (ks - low252) / (high252 - low252).replace(0, np.nan)
+    ind['vol_ratio_inv'] = -(vol20 / vol20.rolling(120).mean() - 1)
+    ind['fx_trend_inv'] = -(close['KRW=X'] / close['KRW=X'].rolling(60).mean() - 1)
 
     try:
         from pykrx import stock
         trading = stock.get_market_trading_value_by_date(
             close.index[0].strftime('%Y%m%d'), close.index[-1].strftime('%Y%m%d'), 'KOSPI'
         )
-        ind['foreign5'] = trading['외국인합계'].rolling(5).sum().reindex(ind.index).ffill()
+        ind['foreign20'] = trading['외국인합계'].rolling(20).sum().reindex(ind.index).ffill()
     except Exception:
         pass
     return ks, ind
 
 @st.cache_data(ttl=3600)
 def load_us_data():
-    tickers = ['^GSPC', '^VIX', 'SPY', 'TLT', 'HYG', 'IEF']
+    # CNN Fear & Greed 핵심 구조 반영: 모멘텀, 52주 강도, 시장폭(RSP/SPY), VIX(50일 대비), 안전자산, 정크본드
+    tickers = ['^GSPC', '^VIX', 'SPY', 'RSP', 'TLT', 'HYG', 'LQD']
     raw = yf.download(tickers, period='5y', auto_adjust=True, progress=False)['Close']
     sp_dates = raw['^GSPC'].dropna().index
     close = raw.ffill().loc[sp_dates].dropna()
 
     sp = close['^GSPC']
+    low252 = sp.rolling(252).min()
+    high252 = sp.rolling(252).max()
+
     ind = pd.DataFrame(index=close.index)
-    ind['rsi14'] = calc_rsi(sp, 14)
-    ind['mom20'] = sp / sp.rolling(20).mean() - 1
     ind['mom125'] = sp / sp.rolling(125).mean() - 1
-    ind['vix_inv'] = -close['^VIX']
-    ind['safe_hav'] = close['SPY'] / close['TLT']
-    ind['junk_bnd'] = close['HYG'] / close['IEF']
+    ind['pos52w'] = (sp - low252) / (high252 - low252).replace(0, np.nan)
+    ind['breadth'] = (close['RSP'] / close['SPY']).pct_change(20)
+    ind['vix_ma50_inv'] = -(close['^VIX'] / close['^VIX'].rolling(50).mean() - 1)
+    ind['safe_haven'] = close['SPY'].pct_change(20) - close['TLT'].pct_change(20)
+    ind['junk_demand'] = close['HYG'] / close['LQD']
     return sp, ind
+
+def zscore_to_100(ind, window=252):
+    mean = ind.rolling(window).mean()
+    std = ind.rolling(window).std().replace(0, np.nan)
+    z = (ind - mean) / std
+    # Z-Score를 0~100으로 부드럽게 변환 (평균=50, ±2표준편차≈85/15)
+    return 100.0 / (1.0 + np.exp(-z * 0.85))
 
 def calc_full_df(price, ind, ema_long, fg_smooth):
     df = pd.DataFrame(index=price.index)
     df['price'] = price
-    raw_fg = (ind.rolling(252).rank(pct=True) * 100).mean(axis=1)
+    scores = zscore_to_100(ind, window=252)
+    raw_fg = scores.mean(axis=1)
     df['fg'] = raw_fg if fg_smooth == 1 else raw_fg.ewm(span=fg_smooth).mean()
     df['ema'] = df['fg'].ewm(span=ema_long).mean()
     df['osc'] = (df['fg'] - df['ema']) / 500.0
@@ -131,7 +140,6 @@ def plot_triple_axis_plotly(df, index_name, ema_long, period_label):
 
     fig = go.Figure()
 
-    # 왼쪽 Y축: Fear & Greed Index (파랑) + EMA (주황)
     fig.add_trace(go.Scatter(
         x=df.index, y=df['fg'], name='Fear & Greed Index',
         line=dict(color='#1f77b4', width=2.2), yaxis='y',
@@ -142,15 +150,11 @@ def plot_triple_axis_plotly(df, index_name, ema_long, period_label):
         line=dict(color='#ff7f0e', width=1.8), yaxis='y',
         hovertemplate='%{y:.1f}'
     ))
-
-    # 오른쪽 1번 Y축: 주가 지수 (회색)
     fig.add_trace(go.Scatter(
         x=df.index, y=df['price'], name=index_name,
         line=dict(color='gray', width=1.3), opacity=0.8, yaxis='y2',
         hovertemplate='%{y:,.1f}'
     ))
-
-    # 오른쪽 2번 Y축: Oscillator (보라, 0선 중심)
     fig.add_trace(go.Scatter(
         x=df.index, y=df['osc'], name='Fear & Greed Oscillator',
         line=dict(color='#7b68ee', width=1.7), yaxis='y3',
