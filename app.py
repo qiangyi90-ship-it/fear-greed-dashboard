@@ -32,7 +32,6 @@ with st.sidebar:
     display_days = period_map[period_label]
     ema_long = st.slider("기준 이동평균 (EMA)", min_value=10, max_value=40, value=20)
     fg_smooth = st.slider("지수 스무딩 (1 = 당일 원시값)", min_value=1, max_value=5, value=1)
-    ma_regime = st.slider("공격/방어 기준선 (일)", min_value=60, max_value=200, value=120, step=10)
     if st.button("데이터 새로고침"):
         st.cache_data.clear()
         st.rerun()
@@ -44,11 +43,11 @@ def calc_rsi(series, period=14):
     rs = gain / loss.replace(0, 1e-10)
     return 100 - (100 / (1 + rs))
 
-# --- 데이터 수집 (1시간 캐싱) ---
+# --- 데이터 수집 (구간별 예측력 검증을 위해 최근 5년치 수집, 1시간 캐싱) ---
 @st.cache_data(ttl=3600)
 def load_kr_data():
     tickers = ['^KS11', 'KRW=X']
-    raw = yf.download(tickers, period='3y', auto_adjust=True, progress=False)['Close']
+    raw = yf.download(tickers, period='5y', auto_adjust=True, progress=False)['Close']
     ks_dates = raw['^KS11'].dropna().index
     close = raw.ffill().loc[ks_dates].dropna()
 
@@ -73,7 +72,7 @@ def load_kr_data():
 @st.cache_data(ttl=3600)
 def load_us_data():
     tickers = ['^GSPC', '^VIX', 'SPY', 'TLT', 'HYG', 'IEF']
-    raw = yf.download(tickers, period='3y', auto_adjust=True, progress=False)['Close']
+    raw = yf.download(tickers, period='5y', auto_adjust=True, progress=False)['Close']
     sp_dates = raw['^GSPC'].dropna().index
     close = raw.ffill().loc[sp_dates].dropna()
 
@@ -87,26 +86,44 @@ def load_us_data():
     ind['junk_bnd'] = close['HYG'] / close['IEF']
     return sp, ind
 
-def calc_df(price, ind, ema_long, fg_smooth, ma_regime, display_days):
+def calc_full_df(price, ind, ema_long, fg_smooth):
     df = pd.DataFrame(index=price.index)
     df['price'] = price
-    df['ma_regime'] = price.rolling(ma_regime).mean()
     raw_fg = (ind.rolling(252).rank(pct=True) * 100).mean(axis=1)
     df['fg'] = raw_fg if fg_smooth == 1 else raw_fg.ewm(span=fg_smooth).mean()
     df['ema'] = df['fg'].ewm(span=ema_long).mean()
     df['osc'] = (df['fg'] - df['ema']) / 500.0
-    return df.dropna().tail(display_days)
+    return df.dropna()
 
-def get_mode_text(df, ma_regime):
-    if df['price'].iloc[-1] >= df['ma_regime'].iloc[-1]:
-        return f"🟢 공격 모드 ({ma_regime}일선 위)"
-    return f"🔴 방어 모드 ({ma_regime}일선 아래)"
+def analyze_zones(full_df):
+    tmp = full_df[['price', 'fg']].copy()
+    tmp['r5'] = (tmp['price'].shift(-5) / tmp['price'] - 1) * 100
+    tmp['r20'] = (tmp['price'].shift(-20) / tmp['price'] - 1) * 100
+    tmp['r60'] = (tmp['price'].shift(-60) / tmp['price'] - 1) * 100
+    bins = [0, 20, 40, 60, 80, 100]
+    labels = ['0~20 (극단적 공포)', '20~40 (공포)', '40~60 (중립)', '60~80 (탐욕)', '80~100 (극단적 탐욕)']
+    tmp['구간'] = pd.cut(tmp['fg'], bins=bins, labels=labels, include_lowest=True)
 
-def plot_triple_axis_plotly(df, index_name, ema_long, ma_regime, period_label):
+    rows = []
+    for label in labels:
+        sub = tmp[tmp['구간'] == label]
+        s5, s20, s60 = sub['r5'].dropna(), sub['r20'].dropna(), sub['r60'].dropna()
+        rows.append({
+            'Fear & Greed 구간': label,
+            '표본(일)': len(sub),
+            '1주 평균(%)': round(s5.mean(), 2) if len(s5) else None,
+            '1주 상승확률(%)': round((s5 > 0).mean() * 100, 1) if len(s5) else None,
+            '1개월 평균(%)': round(s20.mean(), 2) if len(s20) else None,
+            '1개월 상승확률(%)': round((s20 > 0).mean() * 100, 1) if len(s20) else None,
+            '3개월 평균(%)': round(s60.mean(), 2) if len(s60) else None,
+            '3개월 상승확률(%)': round((s60 > 0).mean() * 100, 1) if len(s60) else None,
+        })
+    return pd.DataFrame(rows)
+
+def plot_triple_axis_plotly(df, index_name, ema_long, period_label):
     latest_fg = df['fg'].iloc[-1]
     latest_ema = df['ema'].iloc[-1]
     latest_osc = df['osc'].iloc[-1]
-    mode_text = get_mode_text(df, ma_regime)
 
     max_abs = max(abs(df['osc'].min()), abs(df['osc'].max())) * 1.15
     if max_abs == 0:
@@ -126,15 +143,10 @@ def plot_triple_axis_plotly(df, index_name, ema_long, ma_regime, period_label):
         hovertemplate='%{y:.1f}'
     ))
 
-    # 오른쪽 1번 Y축: 주가 지수 (회색) + 공격/방어 기준선 (청록 점선)
+    # 오른쪽 1번 Y축: 주가 지수 (회색)
     fig.add_trace(go.Scatter(
         x=df.index, y=df['price'], name=index_name,
         line=dict(color='gray', width=1.3), opacity=0.8, yaxis='y2',
-        hovertemplate='%{y:,.1f}'
-    ))
-    fig.add_trace(go.Scatter(
-        x=df.index, y=df['ma_regime'], name=f'{index_name} MA{ma_regime} (공격/방어선)',
-        line=dict(color='#00897b', width=1.5, dash='dash'), yaxis='y2',
         hovertemplate='%{y:,.1f}'
     ))
 
@@ -145,7 +157,6 @@ def plot_triple_axis_plotly(df, index_name, ema_long, ma_regime, period_label):
         hovertemplate='%{y:+.4f}'
     ))
 
-    # 기준 점선 (20, 50, 80 및 Oscillator 0선)
     shapes = []
     for y_val in [20, 50, 80]:
         shapes.append(dict(
@@ -160,17 +171,17 @@ def plot_triple_axis_plotly(df, index_name, ema_long, ma_regime, period_label):
     fig.update_layout(
         title=dict(
             text=(
-                f"{index_name} - Fear & Greed Index + EMA{ema_long} + Oscillator ({period_label}) | {mode_text}<br>"
+                f"{index_name} - Fear & Greed Index + EMA{ema_long} + Oscillator ({period_label})<br>"
                 f"<sup>Fear & Greed {latest_fg:.1f} | EMA{ema_long} {latest_ema:.1f} | Oscillator {latest_osc:+.4f}</sup>"
             ),
             x=0.5, xanchor='center'
         ),
-        height=640,
+        height=620,
         template='plotly_white',
         hovermode='x unified',
         shapes=shapes,
         legend=dict(orientation='h', yanchor='bottom', y=1.02, xanchor='left', x=0),
-        margin=dict(l=60, r=70, t=95, b=50),
+        margin=dict(l=60, r=70, t=90, b=50),
         xaxis=dict(
             domain=[0.0, 0.86],
             showspikes=True, spikemode='across', spikesnap='cursor',
@@ -197,26 +208,29 @@ def plot_triple_axis_plotly(df, index_name, ema_long, ma_regime, period_label):
     )
     return fig
 
-with st.spinner("최신 시장 데이터를 불러오는 중입니다..."):
+with st.spinner("최근 5년 시장 데이터를 불러오는 중입니다..."):
     kr_price, kr_ind = load_kr_data()
     us_price, us_ind = load_us_data()
 
-kr_df = calc_df(kr_price, kr_ind, ema_long, fg_smooth, ma_regime, display_days)
-us_df = calc_df(us_price, us_ind, ema_long, fg_smooth, ma_regime, display_days)
+kr_full = calc_full_df(kr_price, kr_ind, ema_long, fg_smooth)
+us_full = calc_full_df(us_price, us_ind, ema_long, fg_smooth)
+
+kr_df = kr_full.tail(display_days)
+us_df = us_full.tail(display_days)
 
 col1, col2 = st.columns(2)
 with col1:
     kr_diff = kr_df['fg'].iloc[-1] - kr_df['fg'].iloc[-2]
     st.metric(
-        f"한국 ({kr_df.index[-1].strftime('%Y-%m-%d')}) · {get_mode_text(kr_df, ma_regime)}",
-        f"{kr_df['fg'].iloc[-1]:.1f} (Osc {kr_df['osc'].iloc[-1]:+.4f})",
+        f"한국 Fear & Greed ({kr_df.index[-1].strftime('%Y-%m-%d')}) · Osc {kr_df['osc'].iloc[-1]:+.4f}",
+        f"{kr_df['fg'].iloc[-1]:.1f}",
         f"{kr_diff:+.1f} (전일 대비)"
     )
 with col2:
     us_diff = us_df['fg'].iloc[-1] - us_df['fg'].iloc[-2]
     st.metric(
-        f"미국 ({us_df.index[-1].strftime('%Y-%m-%d')}) · {get_mode_text(us_df, ma_regime)}",
-        f"{us_df['fg'].iloc[-1]:.1f} (Osc {us_df['osc'].iloc[-1]:+.4f})",
+        f"미국 Fear & Greed ({us_df.index[-1].strftime('%Y-%m-%d')}) · Osc {us_df['osc'].iloc[-1]:+.4f}",
+        f"{us_df['fg'].iloc[-1]:.1f}",
         f"{us_diff:+.1f} (전일 대비)"
     )
 
@@ -224,15 +238,19 @@ tab1, tab2, tab3 = st.tabs(["한국 시장 (KOSPI)", "미국 시장 (S&P 500)", 
 
 with tab1:
     st.plotly_chart(
-        plot_triple_axis_plotly(kr_df, "KOSPI", ema_long, ma_regime, period_label),
+        plot_triple_axis_plotly(kr_df, "KOSPI", ema_long, period_label),
         use_container_width=True
     )
+    st.subheader("KOSPI 구간별 향후 수익률 및 상승 확률 (최근 약 4년 데이터)")
+    st.dataframe(analyze_zones(kr_full), use_container_width=True, hide_index=True)
 
 with tab2:
     st.plotly_chart(
-        plot_triple_axis_plotly(us_df, "S&P 500", ema_long, ma_regime, period_label),
+        plot_triple_axis_plotly(us_df, "S&P 500", ema_long, period_label),
         use_container_width=True
     )
+    st.subheader("S&P 500 구간별 향후 수익률 및 상승 확률 (최근 약 4년 데이터)")
+    st.dataframe(analyze_zones(us_full), use_container_width=True, hide_index=True)
 
 with tab3:
     comp = pd.concat([kr_df['osc'].rename('KOSPI Osc'), us_df['osc'].rename('S&P 500 Osc')], axis=1).ffill().dropna()
